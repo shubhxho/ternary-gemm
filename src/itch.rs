@@ -10,7 +10,7 @@
 //! timestamps are 6-byte nanoseconds since midnight (Eastern); prices are `u32` with 4 implied
 //! decimals (so one cent = 100).
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hasher};
 
 /// One cent in ITCH price units (4 implied decimals).
@@ -287,39 +287,101 @@ struct Order {
     buy: bool,
 }
 
-/// Visible depth for one symbol: price -> resting shares.
+/// One side of a symbol's visible book: price levels with resting shares (always > 0).
+///
+/// Levels sit in a sorted @@Vec@@ with the touch at the **end** (bids by ascending price, asks by
+/// descending price), so the activity near the touch that dominates a real feed touches the last
+/// few entries: finding a level is a short backwards scan, inserting or removing one moves only
+/// the levels between it and the touch, and the depth features read contiguous memory. A level
+/// far from the touch falls back to a binary search. @@BUY@@ selects the ordering.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct Side<const BUY: bool> {
+    /// @@(key, shares)@@ ascending by key, where key = price for bids and @@!price@@ for asks.
+    levels: Vec<(u32, u64)>,
+}
+
+impl<const BUY: bool> Side<BUY> {
+    #[inline(always)]
+    fn key(price: u32) -> u32 {
+        if BUY {
+            price
+        } else {
+            !price
+        }
+    }
+
+    /// Number of price levels.
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.levels.len()
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.levels.is_empty()
+    }
+
+    /// @@(price, shares)@@ from the touch outwards (best bid first / best ask first).
+    #[inline]
+    pub fn iter(&self) -> impl Iterator<Item = (u32, u64)> + '_ {
+        self.levels.iter().rev().map(|&(k, q)| (Self::key(k), q))
+    }
+
+    /// The touch.
+    #[inline]
+    pub fn best(&self) -> Option<(u32, u64)> {
+        self.levels.last().map(|&(k, q)| (Self::key(k), q))
+    }
+
+    /// Add @@delta@@ shares at @@price@@; a level that drops to zero (or below) is removed.
+    #[inline]
+    fn add(&mut self, price: u32, delta: i64) {
+        let k = Self::key(price);
+        let lv = &mut self.levels;
+        // i = number of levels with key <= k (levels[i..] are all closer to the touch).
+        let mut i = lv.len();
+        let mut steps = 0;
+        while i > 0 && lv[i - 1].0 > k {
+            i -= 1;
+            steps += 1;
+            if steps == 16 {
+                i = lv[..i].partition_point(|e| e.0 <= k);
+                break;
+            }
+        }
+        if i > 0 && lv[i - 1].0 == k {
+            let v = lv[i - 1].1 as i64 + delta;
+            if v <= 0 {
+                lv.remove(i - 1);
+            } else {
+                lv[i - 1].1 = v as u64;
+            }
+        } else if delta > 0 {
+            lv.insert(i, (k, delta as u64));
+        }
+    }
+}
+
+/// Visible depth for one symbol.
 #[derive(Debug, Default, Clone)]
 pub struct SymBook {
-    pub bids: BTreeMap<u32, u64>,
-    pub asks: BTreeMap<u32, u64>,
+    pub bids: Side<true>,
+    pub asks: Side<false>,
 }
 
 impl SymBook {
     pub fn best_bid(&self) -> Option<(u32, u64)> {
-        self.bids.iter().next_back().map(|(&p, &q)| (p, q))
+        self.bids.best()
     }
     pub fn best_ask(&self) -> Option<(u32, u64)> {
-        self.asks.iter().next().map(|(&p, &q)| (p, q))
+        self.asks.best()
     }
-    /// Add `delta` shares at `price`; a level that drops to zero (or below) is removed. One tree
-    /// descent per call (the entry handle also does the removal).
+    /// Add @@delta@@ shares at @@price@@ on one side; a level that drops to zero is removed.
     fn level(&mut self, buy: bool, price: u32, delta: i64) {
-        use std::collections::btree_map::Entry;
-        let side = if buy { &mut self.bids } else { &mut self.asks };
-        match side.entry(price) {
-            Entry::Occupied(mut e) => {
-                let v = *e.get() as i64 + delta;
-                if v <= 0 {
-                    e.remove();
-                } else {
-                    *e.get_mut() = v as u64;
-                }
-            }
-            Entry::Vacant(e) => {
-                if delta > 0 {
-                    e.insert(delta as u64);
-                }
-            }
+        if buy {
+            self.bids.add(price, delta)
+        } else {
+            self.asks.add(price, delta)
         }
     }
 }
@@ -610,12 +672,12 @@ pub struct Decision {
 pub fn features(sb: &SymBook, st: &mut FeatState, u: &Update, out: &mut [f32]) -> Option<Decision> {
     // One descent per side: the first level of each iterator is the touch, the next four give
     // the depth features (the reference walks each tree twice).
-    let mut bids = sb.bids.iter().rev();
+    let mut bids = sb.bids.iter();
     let mut asks = sb.asks.iter();
     let (bid, ask) = (bids.next(), asks.next());
     let dt = u.ts.saturating_sub(st.last_ts);
     st.last_ts = u.ts;
-    let (Some((&b0, &b1)), Some((&a0, &a1))) = (bid, ask) else {
+    let (Some((b0, b1)), Some((a0, a1))) = (bid, ask) else {
         return None;
     };
     let (b, a) = ((b0, b1), (a0, a1));
@@ -676,7 +738,7 @@ pub fn features(sb: &SymBook, st: &mut FeatState, u: &Update, out: &mut [f32]) -
     let (mut bd, mut ad) = ([0f32; DEPTH_LEVELS], [0f32; DEPTH_LEVELS]);
     let mut acc = b.1 as f32;
     bd[0] = acc;
-    for (i, (_, &q)) in bids.take(DEPTH_LEVELS - 1).enumerate() {
+    for (i, (_, q)) in bids.take(DEPTH_LEVELS - 1).enumerate() {
         acc += q as f32;
         bd[i + 1] = acc;
     }
@@ -687,7 +749,7 @@ pub fn features(sb: &SymBook, st: &mut FeatState, u: &Update, out: &mut [f32]) -
     }
     acc = a.1 as f32;
     ad[0] = acc;
-    for (i, (_, &q)) in asks.take(DEPTH_LEVELS - 1).enumerate() {
+    for (i, (_, q)) in asks.take(DEPTH_LEVELS - 1).enumerate() {
         acc += q as f32;
         ad[i + 1] = acc;
     }
@@ -828,7 +890,7 @@ pub fn features_reference(
 
     let (mut bd, mut ad) = ([0f32; DEPTH_LEVELS], [0f32; DEPTH_LEVELS]);
     let mut acc = 0f32;
-    for (i, (_, &q)) in sb.bids.iter().rev().take(DEPTH_LEVELS).enumerate() {
+    for (i, (_, q)) in sb.bids.iter().take(DEPTH_LEVELS).enumerate() {
         acc += q as f32;
         bd[i] = acc;
     }
@@ -838,7 +900,7 @@ pub fn features_reference(
         }
     }
     acc = 0.0;
-    for (i, (_, &q)) in sb.asks.iter().take(DEPTH_LEVELS).enumerate() {
+    for (i, (_, q)) in sb.asks.iter().take(DEPTH_LEVELS).enumerate() {
         acc += q as f32;
         ad[i] = acc;
     }
@@ -1122,8 +1184,19 @@ mod tests {
                         }
                     }
                     let b = book.sym(l).unwrap();
-                    let got = if side_buy { &b.bids } else { &b.asks };
-                    assert_eq!(got, &want, "step {step} locate {l} buy {side_buy}");
+                    let got: std::collections::BTreeMap<u32, u64> = if side_buy {
+                        b.bids.iter().collect()
+                    } else {
+                        b.asks.iter().collect()
+                    };
+                    assert_eq!(got, want, "step {step} locate {l} buy {side_buy}");
+                    // Touch-first order on both sides.
+                    let (bp, ap): (Vec<u32>, Vec<u32>) = (
+                        b.bids.iter().map(|e| e.0).collect(),
+                        b.asks.iter().map(|e| e.0).collect(),
+                    );
+                    assert!(bp.windows(2).all(|w| w[0] > w[1]), "bids not descending");
+                    assert!(ap.windows(2).all(|w| w[0] < w[1]), "asks not ascending");
                 }
             }
             let li = u.locate as usize;
