@@ -9,7 +9,8 @@ cargo-fuzz = true
 
 [dependencies]
 libfuzzer-sys = "0.4"
-ternary-gemm = { path = "..", default-features = false, features = ["avx2"] }
+# avx512: fuzz the AVX-512 kernels too (runtime-detected; scalar fallback elsewhere).
+ternary-gemm = { path = "..", default-features = false, features = ["avx512"] }
 
 # Keep the fuzz crate out of the main package's build.
 [workspace]
@@ -25,6 +26,13 @@ bench = false
 [[bin]]
 name = "pack_roundtrip"
 path = "fuzz_targets/pack_roundtrip.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "lanes_kernel"
+path = "fuzz_targets/lanes_kernel.rs"
 test = false
 doc = false
 bench = false
