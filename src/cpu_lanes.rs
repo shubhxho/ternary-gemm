@@ -534,9 +534,80 @@ mod x86 {
     /// `(acc - sum_q) as f32 / s`. Split out so the long-latency `vdivps` of one group of blocks
     /// can be issued before the next group's dot products and overlap with them.
     #[inline(always)]
-    unsafe fn epi_div(acc: __m512i, e: &Epi<'_>) -> __m512 {
+    unsafe fn epi_div(acc: __m512i, e: &Epi<'_>, dv: &DivBy) -> __m512 {
         let v = _mm512_cvtepi32_ps(_mm512_sub_epi32(acc, _mm512_set1_epi32(e.sum_q)));
-        _mm512_div_ps(v, _mm512_set1_ps(e.s))
+        dv.div(v)
+    }
+
+    /// Correctly rounded `v / s` for one layer's scale `s`.
+    ///
+    /// `vdivps` on a 512-bit vector has a long latency and occupies the divider for many cycles;
+    /// in the small layers of a signal model the 16-row blocks' divisions are a visible share of
+    /// the layer. When `s` is in a safe range this uses Markstein's correction instead:
+    /// `y = RN(1/s)` (one scalar division per layer), `q = RN(v·y)`, `r = v - s·q` (exact
+    /// with an FMA), `q' = RN(q + r·y)`. With `y` the correctly rounded reciprocal and `q`
+    /// within one ulp of `v/s`, `q'` is the correctly rounded quotient in round-to-nearest
+    /// (P. Markstein, IBM J. R&D 1990; Theorem 8.10 of his IA-64 book), i.e. the same bits as
+    /// `vdivps`. The range check keeps `v·y`, `s·q` and `r` away from overflow and
+    /// underflow for every `|v| <= 2^32`; outside it (and for zero, subnormal, infinite or NaN
+    /// `s`) the plain division runs.
+    pub(super) struct DivBy {
+        s: __m512,
+        y: __m512,
+        fast: bool,
+    }
+
+    impl DivBy {
+        #[inline(always)]
+        pub(super) unsafe fn new(s: f32) -> Self {
+            let y = 1.0f32 / s;
+            let a = s.abs();
+            let fast = a.is_finite() && (2f32.powi(-60)..=2f32.powi(60)).contains(&a);
+            Self {
+                s: _mm512_set1_ps(s),
+                y: _mm512_set1_ps(y),
+                fast,
+            }
+        }
+
+        #[inline(always)]
+        pub(super) unsafe fn div(&self, v: __m512) -> __m512 {
+            if self.fast {
+                let q = _mm512_mul_ps(v, self.y);
+                let r = _mm512_fnmadd_ps(q, self.s, v);
+                _mm512_fmadd_ps(r, self.y, q)
+            } else {
+                _mm512_div_ps(v, self.s)
+            }
+        }
+    }
+
+    /// Test hook: @@xs.len() % 16 == 0@@; returns the first @@(x, fast, div)@@ whose bits differ.
+    #[cfg(test)]
+    #[target_feature(enable = "avx512f")]
+    pub(super) unsafe fn div_mismatch(s: f32, xs: &[f32]) -> Option<(f32, f32, f32)> {
+        let dv = DivBy::new(s);
+        let sv = _mm512_set1_ps(s);
+        for c in xs.as_chunks::<16>().0 {
+            let v = _mm512_loadu_ps(c.as_ptr());
+            let (f, d) = (dv.div(v), _mm512_div_ps(v, sv));
+            if _mm512_cmpneq_epi32_mask(_mm512_castps_si512(f), _mm512_castps_si512(d)) != 0 {
+                let (mut fa, mut da) = ([0f32; 16], [0f32; 16]);
+                _mm512_storeu_ps(fa.as_mut_ptr(), f);
+                _mm512_storeu_ps(da.as_mut_ptr(), d);
+                let i = (0..16)
+                    .find(|&i| fa[i].to_bits() != da[i].to_bits())
+                    .unwrap();
+                return Some((c[i], fa[i], da[i]));
+            }
+        }
+        None
+    }
+
+    #[cfg(test)]
+    pub(super) fn div_is_fast(s: f32) -> bool {
+        // SAFETY: only reads the flag; the vectors are never used.
+        unsafe { DivBy::new(s).fast }
     }
 
     /// Second half: `* scale + bias`, activation, masked store; returns lane-wise |result|
@@ -575,6 +646,7 @@ mod x86 {
         range: std::ops::Range<usize>,
     ) -> f32 {
         let d = D::new();
+        let dv = DivBy::new(e.s);
         let qp = q.as_ptr();
         let mut mx = _mm512_setzero_ps();
         let mut b = range.start;
@@ -594,7 +666,7 @@ mod x86 {
                 mx = _mm512_max_ps(mx, epi_finish(*v, e, (pb + i) * ROWS, p.n, dst));
             }
             for (v, a) in pv.iter_mut().zip(s.iter().flatten()) {
-                *v = epi_div(*a, e);
+                *v = epi_div(*a, e, &dv);
             }
             (pb, pn) = (b, 2 * SUPER);
             b += 2 * SUPER;
@@ -605,7 +677,7 @@ mod x86 {
                 mx = _mm512_max_ps(mx, epi_finish(*v, e, (pb + i) * ROWS, p.n, dst));
             }
             for (v, a) in pv.iter_mut().zip(s.iter().flatten()) {
-                *v = epi_div(*a, e);
+                *v = epi_div(*a, e, &dv);
             }
             (pb, pn) = (b, SUPER);
             b += SUPER;
@@ -616,13 +688,13 @@ mod x86 {
         while b + 2 <= range.end {
             let s = blocks::<2, D>(&d, p, qp, b);
             for (i, v) in s.iter().enumerate() {
-                let v = epi_div(*v, e);
+                let v = epi_div(*v, e, &dv);
                 mx = _mm512_max_ps(mx, epi_finish(v, e, (b + i) * ROWS, p.n, dst));
             }
             b += 2;
         }
         if b < range.end {
-            let v = epi_div(block1::<D>(&d, p, qp, b), e);
+            let v = epi_div(block1::<D>(&d, p, qp, b), e, &dv);
             mx = _mm512_max_ps(mx, epi_finish(v, e, b * ROWS, p.n, dst));
         }
         // Max is exact and order independent for non-NaN values.
@@ -792,6 +864,103 @@ mod tests {
                     );
                     assert_eq!(m.to_bits(), want_max.to_bits(), "max {n}x{k} {act:?}");
                 }
+            }
+        }
+    }
+
+    /// Scales the quantizer can produce (@@127 / max(m, 1e-5)@@) and awkward ones.
+    #[cfg(all(target_arch = "x86_64", feature = "avx512"))]
+    fn div_scales(rng: &mut StdRng, n: usize) -> Vec<f32> {
+        let mut v = vec![1.0f32, 127.0, 127.0 / 1e-5, 3.0, 0.1, 1.0 / 3.0];
+        for e in -64..=64 {
+            let p = 2f32.powi(e);
+            // power of two, all-ones significand, and neighbours
+            v.extend([p, p * (2.0 - f32::EPSILON), p.next_up(), p.next_down()]);
+        }
+        v.extend([
+            2f32.powi(-60).next_down(),
+            2f32.powi(60).next_up(),
+            f32::MIN_POSITIVE,
+        ]);
+        v.extend([0.0, -0.0, f32::INFINITY, f32::NAN, 1e-40]);
+        while v.len() < n {
+            let m: f32 = 2f32.powf(rng.random_range(-40.0f32..40.0));
+            v.push(127.0 / m.max(1e-5));
+            v.push(2f32.powf(rng.random_range(-70.0f32..70.0)));
+            v.push(-2f32.powf(rng.random_range(-70.0f32..70.0)));
+        }
+        v
+    }
+
+    /// The accumulators the epilogue divides: integers (as f32) of every size up to 2^32 plus
+    /// some non-integers.
+    #[cfg(all(target_arch = "x86_64", feature = "avx512"))]
+    fn div_inputs(rng: &mut StdRng, dense: i32) -> Vec<f32> {
+        let mut x: Vec<f32> = (-dense..=dense).map(|i| i as f32).collect();
+        for _ in 0..1 << 16 {
+            x.push(rng.random::<i32>() as f32);
+            x.push((rng.random::<i32>() >> rng.random_range(0..31)) as f32);
+            x.push(rng.random_range(-1e6f32..1e6));
+        }
+        for e in 0..32 {
+            let p = 2f32.powi(e);
+            x.extend([
+                p,
+                -p,
+                p.next_up(),
+                p.next_down(),
+                -p.next_up(),
+                4294967296.0,
+            ]);
+        }
+        x.truncate(x.len() / 16 * 16);
+        x
+    }
+
+    /// The reciprocal + FMA correction in the fused epilogue gives the same bits as vdivps.
+    #[cfg(all(target_arch = "x86_64", feature = "avx512"))]
+    #[test]
+    fn epilogue_division_matches_vdivps() {
+        if !std::is_x86_feature_detected!("avx512f") {
+            eprintln!("skipped: no AVX-512");
+            return;
+        }
+        let mut rng = StdRng::seed_from_u64(25);
+        let (ns, dense) = if cfg!(debug_assertions) {
+            (60, 1 << 10)
+        } else {
+            (1500, 1 << 17)
+        };
+        let xs = div_inputs(&mut rng, dense);
+        let mut fast = 0;
+        for s in div_scales(&mut rng, ns) {
+            fast += x86::div_is_fast(s) as usize;
+            // SAFETY: AVX-512F detected above; xs.len() is a multiple of 16.
+            if let Some((x, f, d)) = unsafe { x86::div_mismatch(s, &xs) } {
+                panic!(
+                    "{x} / {s}: fast {f:e} ({:#x}) vs div {d:e} ({:#x})",
+                    f.to_bits(),
+                    d.to_bits()
+                );
+            }
+        }
+        assert!(fast > ns / 2, "fast path barely exercised ({fast})");
+    }
+
+    /// Longer sweep (run with @@--ignored@@): many more scales and every integer below 2^22.
+    #[cfg(all(target_arch = "x86_64", feature = "avx512"))]
+    #[test]
+    #[ignore]
+    fn epilogue_division_matches_vdivps_long() {
+        if !std::is_x86_feature_detected!("avx512f") {
+            return;
+        }
+        let mut rng = StdRng::seed_from_u64(26);
+        let xs = div_inputs(&mut rng, 1 << 22);
+        for s in div_scales(&mut rng, 20_000) {
+            // SAFETY: AVX-512F detected above; xs.len() is a multiple of 16.
+            if let Some((x, f, d)) = unsafe { x86::div_mismatch(s, &xs) } {
+                panic!("{x} / {s}: fast {f:e} vs div {d:e}");
             }
         }
     }

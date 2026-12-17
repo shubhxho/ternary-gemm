@@ -7,6 +7,11 @@ All notable changes are listed here. The format follows
 ## [Unreleased]
 
 ### Changed
+* `cpu_lanes` fused epilogue: the per-block `vdivps` by the layer scale is replaced by a
+  correctly rounded reciprocal + FMA correction (Markstein), same bits; `vdivps` is kept for
+  scales outside [2^-60, 2^60]. Measured p50, 5 interleaved runs vs `main` 06ecb60: tiny
+  0.700 → 0.658 µs, small and medium unchanged; ITCH replay inference 664 → 626 ns, end to end
+  1.106 → 1.048 µs (`results/20261217-epilogue-div/`).
 * `cpu_lanes`: full groups of 64 rows use a super-block layout where the four codes in a byte
   share one activation broadcast, so the raw byte feeds `vpdpbusd` directly and only three bit
   pairs are decoded (7 vector ops per 256 weights instead of 8). Bit-exact. Measured p50, same VM,
