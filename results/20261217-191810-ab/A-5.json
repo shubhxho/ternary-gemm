@@ -1,0 +1,25 @@
+{
+  "schema_version": 1,
+  "kind": "latency",
+  "tool": "latency",
+  "environment": {
+    "crate_version": "0.1.0",
+    "git_sha": "e66c7c2f0fdc860760b638290e3bb489ab8b4ffe",
+    "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+    "os": "linux-x86_64",
+    "kernel": "6.12.115+",
+    "cpu": "Intel(R) Xeon(R) Processor",
+    "logical_cpus": 1,
+    "cpu_governor": null,
+    "gpu": null,
+    "unix_time": 1797515468
+  },
+  "results": [
+    {"model": "tiny 64-256-256-1", "path": "CPU ternary SIMD (CpuEngine)", "device": "CPU: Intel(R) Xeon(R) Processor; 8 logical CPUs; pinned to 1", "iters": 20000, "p50_us": 0.728, "p90_us": 0.735, "p99_us": 0.894, "p999_us": 1.021, "max_us": 10.796, "mean_us": 0.7336898999998878, "std_us": 0.11750961253442203, "joules_per_inference": null},
+    {"model": "tiny 64-256-256-1", "path": "CPU dense f32 SIMD", "device": "CPU: Intel(R) Xeon(R) Processor; 8 logical CPUs; pinned to 1", "iters": 20000, "p50_us": 5.922, "p90_us": 5.976, "p99_us": 7.423, "p999_us": 13.984, "max_us": 40.719, "mean_us": 5.964348450000101, "std_us": 0.5902365182980445, "joules_per_inference": null},
+    {"model": "small 256-1024-1024-16", "path": "CPU ternary SIMD (CpuEngine)", "device": "CPU: Intel(R) Xeon(R) Processor; 8 logical CPUs; pinned to 1", "iters": 20000, "p50_us": 7.784, "p90_us": 7.812, "p99_us": 7.867, "p999_us": 16.202, "max_us": 37.301, "mean_us": 7.819943399999793, "std_us": 0.6023809855867298, "joules_per_inference": null},
+    {"model": "small 256-1024-1024-16", "path": "CPU dense f32 SIMD", "device": "CPU: Intel(R) Xeon(R) Processor; 8 logical CPUs; pinned to 1", "iters": 20000, "p50_us": 171.364, "p90_us": 180.066, "p99_us": 251.219, "p999_us": 501.534, "max_us": 9540.078, "mean_us": 176.28110025000055, "std_us": 89.22418745274345, "joules_per_inference": null},
+    {"model": "medium 1024-1024-1024-1024-4", "path": "CPU ternary SIMD (CpuEngine)", "device": "CPU: Intel(R) Xeon(R) Processor; 8 logical CPUs; pinned to 1", "iters": 20000, "p50_us": 17.68, "p90_us": 17.802, "p99_us": 22.48, "p999_us": 33.608, "max_us": 4404.256, "mean_us": 18.02391844999994, "std_us": 31.037835209028348, "joules_per_inference": null},
+    {"model": "medium 1024-1024-1024-1024-4", "path": "CPU dense f32 SIMD", "device": "CPU: Intel(R) Xeon(R) Processor; 8 logical CPUs; pinned to 1", "iters": 20000, "p50_us": 480.479, "p90_us": 496.901, "p99_us": 651.602, "p999_us": 1345.038, "max_us": 5749.52, "mean_us": 489.5959148499998, "std_us": 86.97253163008709, "joules_per_inference": null}
+  ]
+}

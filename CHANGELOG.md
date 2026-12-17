@@ -6,7 +6,24 @@ All notable changes are listed here. The format follows
 
 ## [Unreleased]
 
+### Changed
+* `cpu_lanes`: full groups of 64 rows use a super-block layout where the four codes in a byte
+  share one activation broadcast, so the raw byte feeds `vpdpbusd` directly and only three bit
+  pairs are decoded (7 vector ops per 256 weights instead of 8). Bit-exact. Measured p50, same VM,
+  interleaved against `main` b814b31: tiny 0.732 → 0.700 µs, small 7.78 → 6.90 µs, medium 17.80 →
+  15.79 µs; ITCH replay end to end 1.105 → 1.078 µs (`docs/CPU_PERF.md`, `results/20261217-*`).
+* CI: the test job runs the whole suite with `--features avx512` (the `cpu_lanes` unit tests
+  never ran before); new bench-smoke job (criterion `--test`, short latency run, schema check).
+
+### Fixed
+* Two broken intra-doc links that failed `cargo doc -D warnings`; `ruff format` on the files the
+  python-lint job flagged.
+
 ### Added
+* `scripts/bench_cpu_ab.sh` (`make bench-ab`): interleaved, pinned A/B of a base rev against
+  the working tree, writing `results/<time>-ab/` with env.txt and a summary table
+  (`scripts/summarize_runs.py`: median p50/p99, run-to-run spread, ratio).
+* `lanes_gemv` criterion group (kernel alone).
 * Improved ITCH training recipe (`scripts/itch_train.py --recipe improved`, the new default):
   all 3.61M labelled train samples, AdamW, cosine LR, and QAT logit distillation from the
   frozen dense teacher. Same official split, features and `[64, 256, 256, 1]` architecture as
