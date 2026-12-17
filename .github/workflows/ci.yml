@@ -85,6 +85,28 @@ jobs:
       - name: Bench scripts parse
         run: bash -n scripts/bench_cpu_ab.sh
 
+  sde:
+    name: AVX-512 kernels under Intel SDE (Sapphire Rapids)
+    # Hosted runners are often AMD or older Intel parts without AVX-512 VNNI/GFNI/VBMI, so the
+    # cpu_lanes kernels would silently fall back to the scalar path. Run the bit-exact suites
+    # under Intel SDE emulating Sapphire Rapids, and fail if the AVX-512 path did not run.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          submodules: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      # Pinned to the v7.0 commit. The action downloads SDE 10.17.0 and checks its SHA-256.
+      - uses: petarpetrovt/setup-sde@88f87005bd9adf38850e3393f7cd7484f88c1859
+      - name: cpu_lanes + mlp + quantizer tests under sde64 -spr
+        env:
+          TERNARY_REQUIRE_AVX512: "1"
+        run: |
+          export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER="$SDE_PATH/sde64 -spr --"
+          cargo test --release --features avx512 --lib -- cpu_lanes mlp
+          cargo test --release --features avx512 --test mlp
+
   msrv:
     name: MSRV (1.88)
     runs-on: ubuntu-latest
@@ -172,7 +194,7 @@ jobs:
       - name: Run each target
         working-directory: fuzz
         run: |
-          for t in tgm_parse pack_roundtrip quantize_simd; do
+          for t in tgm_parse pack_roundtrip quantize_simd lanes_kernel; do
             cargo fuzz run "$t" -- -max_total_time=30
           done
 

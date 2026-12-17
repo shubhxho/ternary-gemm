@@ -4,7 +4,7 @@ PY ?= python3
 
 # make langs [ZIG=... MOJO=... JULIA=... FUTHARK=... PYTHON=...]: other-language ports vs the Rust vectors
 .PHONY: langs lang-vectors
-.PHONY: all check fmt fmt-check clippy test doc compile-check latency-cpu bench bench-ab bench-smoke hooks deny msrv fuzz latency-json compare results-validate roofline autotune clean
+.PHONY: all check fmt fmt-check clippy test doc compile-check latency-cpu bench bench-ab bench-smoke hooks deny msrv fuzz latency-json compare results-validate roofline autotune sde-test clean
 
 all: check
 
@@ -68,6 +68,11 @@ bench-smoke:
 	$(CARGO) run --release --features avx512 --bin latency -- --cpu-only --skip-reference --iters 2000 --warmup 200 --json target/bench-smoke.json
 	$(PY) scripts/compare_results.py validate target/bench-smoke.json
 
+# The CI "sde" job locally: AVX-512 kernel tests under Intel SDE (SDE_PATH = extracted SDE dir).
+sde-test:
+	TERNARY_REQUIRE_AVX512=1 CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER="$(SDE_PATH)/sde64 -spr --" $(CARGO) test --release --features avx512 --lib -- cpu_lanes mlp
+	TERNARY_REQUIRE_AVX512=1 CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER="$(SDE_PATH)/sde64 -spr --" $(CARGO) test --release --features avx512 --test mlp
+
 # Full GPU benchmark (fails without a GPU).
 bench:
 	./scripts/bench.sh
@@ -83,7 +88,7 @@ hooks:
 	@echo "pre-commit hook installed (scripts/hooks/pre-commit)"
 
 fuzz: ## run every fuzz target for FUZZ_SECS (default 60) seconds (nightly + cargo-fuzz)
-	cd fuzz && for t in tgm_parse pack_roundtrip quantize_simd; do cargo +nightly fuzz run $$t -- -max_total_time=$${FUZZ_SECS:-60} || exit 1; done
+	cd fuzz && for t in tgm_parse pack_roundtrip quantize_simd lanes_kernel; do cargo +nightly fuzz run $$t -- -max_total_time=$${FUZZ_SECS:-60} || exit 1; done
 
 clean:
 	$(CARGO) clean

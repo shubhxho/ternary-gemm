@@ -796,6 +796,18 @@ mod tests {
         }
     }
 
+    /// With `TERNARY_REQUIRE_AVX512=1` (set by the CI job that runs under Intel SDE), fail
+    /// instead of quietly testing the scalar fallback.
+    #[test]
+    fn avx512_path_present_when_required() {
+        if std::env::var_os("TERNARY_REQUIRE_AVX512").is_some_and(|v| v == "1") {
+            assert!(
+                available(),
+                "TERNARY_REQUIRE_AVX512=1 but the AVX-512 lanes kernel is not available                  (built without --features avx512, or the CPU lacks F/BW/VNNI + GFNI/VBMI)"
+            );
+        }
+    }
+
     #[test]
     fn quantize_with_max_matches_scalar() {
         let mut rng = StdRng::seed_from_u64(24);
