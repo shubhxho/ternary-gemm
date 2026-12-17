@@ -20,6 +20,9 @@ All notable changes are listed here. The format follows
   python-lint job flagged.
 
 ### Added
+* `scripts/itch_ab.sh` (`make itch-ab`): interleaved, pinned ITCH replay A/B of a base rev
+  against the working tree with a per-stage summary (`scripts/summarize_itch_runs.py`), plus an
+  A/A noise-floor run on the build VM (`docs/ITCH_REPLAY.md`).
 * `scripts/bench_cpu_ab.sh` (`make bench-ab`): interleaved, pinned A/B of a base rev against
   the working tree, writing `results/<time>-ab/` with env.txt and a summary table
   (`scripts/summarize_runs.py`: median p50/p99, run-to-run spread, ratio).

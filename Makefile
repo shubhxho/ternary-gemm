@@ -4,7 +4,7 @@ PY ?= python3
 
 # make langs [ZIG=... MOJO=... JULIA=... FUTHARK=... PYTHON=...]: other-language ports vs the Rust vectors
 .PHONY: langs lang-vectors
-.PHONY: all check fmt fmt-check clippy test doc compile-check latency-cpu bench bench-ab bench-smoke hooks deny msrv fuzz latency-json compare results-validate roofline autotune clean
+.PHONY: all check fmt fmt-check clippy test doc compile-check latency-cpu bench bench-ab bench-smoke itch-ab hooks deny msrv fuzz latency-json compare results-validate roofline autotune clean
 
 all: check
 
@@ -61,6 +61,10 @@ autotune:
 BASE ?= origin/main
 bench-ab:
 	./scripts/bench_cpu_ab.sh $(BASE)
+
+# Interleaved ITCH replay A/B (needs SLICE or data/itch/slice.itch): results/<time>-itch-ab/summary.md
+itch-ab:
+	./scripts/itch_ab.sh $(BASE)
 
 # What the CI bench-smoke job runs (each criterion bench once, short latency run, schema check).
 bench-smoke:

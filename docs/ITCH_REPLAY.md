@@ -21,6 +21,20 @@ scripts/itch_gpu.sh          # on a CUDA box: GPU replay (batch 1) + GPU through
 Raw data is never committed (`.gitignore`). The committed results and the two trained models are
 in [`results/itch-20261125/`](../results/itch-20261125/).
 
+
+### A/B against another revision
+
+`scripts/itch_ab.sh [BASE]` (or `make itch-ab BASE=<rev>`) builds a base revision in a temporary
+worktree and the working tree, replays the same slice with the same model on one pinned core,
+alternating A and B, and writes `results/<time>-itch-ab/` with env.txt and a per-stage summary
+(median p50 and p99 across runs, min-max of p50, ratio) from `scripts/summarize_itch_runs.py`.
+
+Noise floor on the 8-vCPU Xeon VM: an A/A run (both sides `main` 06ecb60, three runs each,
+`results/20261217-231602-itch-ab`) came out at 0.93x on features + normalize (p50 255.8-312.5 ns across runs) and
+0.98x end to end, with the inference stage within 1%. So on this machine, stage differences
+under about 7% and end-to-end differences under about 3% from three runs are not evidence of
+anything.
+
 ## Data slice
 
 | | |

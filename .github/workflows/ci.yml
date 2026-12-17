@@ -83,7 +83,7 @@ jobs:
       - run: python3 scripts/compare_results.py validate bench-smoke.json
       - run: python3 scripts/summarize_runs.py "smoke=bench-smoke.json" --all-paths >> "$GITHUB_STEP_SUMMARY"
       - name: Bench scripts parse
-        run: bash -n scripts/bench_cpu_ab.sh
+        run: for f in scripts/bench_cpu_ab.sh scripts/itch_ab.sh; do bash -n "$f"; done
 
   msrv:
     name: MSRV (1.88)
