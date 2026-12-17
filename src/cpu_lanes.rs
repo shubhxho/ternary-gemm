@@ -11,6 +11,14 @@
 //! lane, so one `vpdpbusd` adds them into all 16 row sums at once. No horizontal reduction is
 //! needed: after the last `g` the four per-part accumulators are added and lane `r` *is* row `r`.
 //!
+//! **Super-blocks.** Every full group of four 16-row blocks (64 rows) is stored differently: the
+//! four bit pairs of a byte hold the codes of rows `r`, `r + 16`, `r + 32`, `r + 48` at the
+//! **same** `k`, so they share one broadcast of four activations. That lets the kernel feed the
+//! raw byte straight to `vpdpbusd` (it sums to `S0 + 4·S1 + 16·S2 + 64·S3`), decode only bit
+//! pairs 1..3, and recover `S0` at the end with shifts and subtractions: 7 vector ops per 256
+//! weights instead of 8 (the loop is bound by those ops, not by memory). The up to three
+//! leftover blocks of a layer keep the 16-row layout above.
+//!
 //! [`layer`] fuses the dequant epilogue (`act(((acc - sum_q) / s) * scale + bias)`, same IEEE
 //! operations and order as the scalar reference, no FMA contraction) and the absmax needed by the
 //! next layer's int8 quantizer into the same pass, so the `vdivps` of block `b` overlaps the dot
@@ -30,8 +38,38 @@ pub struct PackedLanes {
     pub k: usize,
     blocks: usize,
     groups: usize,
-    /// `[block][group][lane]` u32 words.
+    /// Number of 64-row super-blocks (the first `4 * supers` blocks use the super-block layout).
+    supers: usize,
+    /// u32 words; every 16-row block owns `groups * ROWS` of them (a super-block owns 4 blocks' worth).
     data: Vec<u32>,
+}
+
+/// Blocks per super-block.
+pub const SUPER: usize = 4;
+
+/// Word holding the code of weight `(r, c)`. The first `4 * supers` blocks use the super-block
+/// layout: word `(s, g4, lane)`, byte `j` = `k = 4 * g4 + j`, bit pair `p` = row
+/// `64 * s + 16 * p + lane`, so the four bit pairs of a byte share one activation. Tail blocks
+/// use the 16-row layout from the module docs. Both give each block `groups * ROWS` words.
+#[inline]
+fn word_index(r: usize, c: usize, groups: usize, supers: usize) -> usize {
+    let b = r / ROWS;
+    if b < SUPER * supers {
+        ((r / (SUPER * ROWS)) * groups * (KG / 4) + c / 4) * ROWS + r % ROWS
+    } else {
+        (b * groups + c / KG) * ROWS + r % ROWS
+    }
+}
+
+/// Bit offset of weight `(r, c)` inside its word (see [`word_index`]).
+#[inline]
+fn bit_shift(r: usize, c: usize, supers: usize) -> u32 {
+    if r / ROWS < SUPER * supers {
+        (8 * (c % 4) + 2 * ((r / ROWS) % SUPER)) as u32
+    } else {
+        let off = c % KG;
+        (8 * (off % 4) + 2 * (off / 4)) as u32
+    }
 }
 
 impl PackedLanes {
@@ -42,15 +80,14 @@ impl PackedLanes {
         assert!(n > 0 && k > 0, "empty layer");
         let blocks = n.div_ceil(ROWS);
         let groups = k.div_ceil(KG);
+        let supers = blocks / SUPER;
         let mut data = vec![0u32; blocks * groups * ROWS];
         for r in 0..n {
             for c in 0..k {
                 let v = w[r * k + c];
                 debug_assert!((-1..=1).contains(&v));
                 let code = (v + 1) as u32;
-                let (g, off) = (c / KG, c % KG);
-                let (p, j) = (off / 4, off % 4);
-                data[((r / ROWS) * groups + g) * ROWS + r % ROWS] |= code << (8 * j + 2 * p);
+                data[word_index(r, c, groups, supers)] |= code << bit_shift(r, c, supers);
             }
         }
         Self {
@@ -58,6 +95,7 @@ impl PackedLanes {
             k,
             blocks,
             groups,
+            supers,
             data,
         }
     }
@@ -86,20 +124,14 @@ impl PackedLanes {
     /// Scalar decode of the layout: `out[r] = sum_c code[r][c] * q[c]` for `r < n_padded()`.
     pub fn gemv_scalar(&self, q: &[i8], out: &mut [i32]) {
         assert!(q.len() >= self.q_len() && out.len() >= self.n_padded());
-        for b in 0..self.blocks {
-            for lane in 0..ROWS {
-                let mut acc = 0i32;
-                for g in 0..self.groups {
-                    let word = self.data[(b * self.groups + g) * ROWS + lane];
-                    for p in 0..4 {
-                        for j in 0..4 {
-                            let c = ((word >> (8 * j + 2 * p)) & 3) as i32;
-                            acc += c * q[g * KG + 4 * p + j] as i32;
-                        }
-                    }
-                }
-                out[b * ROWS + lane] = acc;
+        for r in 0..self.n_padded() {
+            let mut acc = 0i32;
+            for c in 0..self.q_len() {
+                let word = self.data[word_index(r, c, self.groups, self.supers)];
+                let code = (word >> bit_shift(r, c, self.supers)) & 3;
+                acc += code as i32 * q[c] as i32;
             }
+            out[r] = acc;
         }
     }
 }
@@ -207,7 +239,8 @@ pub fn layer(
                 // Per-thread maxima on the stack (no allocation on the hot path).
                 const MAXT: usize = 64;
                 let t = t.min(MAXT);
-                let per = p.blocks.div_ceil(t);
+                // Split on super-block boundaries (the kernels need aligned range starts).
+                let per = p.blocks.div_ceil(t).next_multiple_of(SUPER);
                 let maxes: [std::sync::atomic::AtomicU32; MAXT] =
                     std::array::from_fn(|_| std::sync::atomic::AtomicU32::new(0));
                 let d = SyncPtr(dst.as_mut_ptr());
@@ -358,6 +391,59 @@ mod x86 {
         out
     }
 
+    /// One super-block word: the raw byte (all four bit pairs at once, weights 1, 4, 16, 64) and
+    /// bit pairs 1..3 decoded, all against the same broadcast activations.
+    #[inline(always)]
+    unsafe fn sstep<D: Decode>(d: &D, acc: &mut [__m512i; 4], v: __m512i, qv: __m512i) {
+        acc[0] = _mm512_dpbusd_epi32(acc[0], v, qv);
+        for part in 1..4 {
+            acc[part] = _mm512_dpbusd_epi32(acc[part], d.part(v, part), qv);
+        }
+    }
+
+    /// Row sums of `NS` consecutive super-blocks starting at block `b0` (a multiple of
+    /// [`SUPER`], inside the super-block region); `out[i][p]` is block `b0 + 4i + p`.
+    ///
+    /// A super-block word costs one `vpdpbusd` on the raw byte plus three decode + `vpdpbusd`
+    /// pairs (7 vector ops per 256 weights instead of 8): the raw byte sums to
+    /// `S0 + 4 S1 + 16 S2 + 64 S3`, so `S0` falls out at the end with three shifts and
+    /// subtractions. That is exact in wrapping i32 arithmetic, whatever the intermediate values.
+    #[inline(always)]
+    pub(super) unsafe fn supers<const NS: usize, D: Decode>(
+        d: &D,
+        p: &PackedLanes,
+        q: *const i8,
+        b0: usize,
+    ) -> [[__m512i; 4]; NS] {
+        let gq = p.groups * (KG / 4);
+        let base = p.data.as_ptr().add(b0 * p.groups * ROWS);
+        let qp = q as *const i32;
+        let mut acc = [[[_mm512_setzero_si512(); 4]; NS]; 2];
+        // gq is a multiple of 4, so the two accumulator sets (even / odd words) need no tail.
+        let mut g = 0;
+        while g < gq {
+            for (h, set) in acc.iter_mut().enumerate() {
+                let qv = _mm512_set1_epi32(qp.add(g + h).read_unaligned());
+                for (i, a) in set.iter_mut().enumerate() {
+                    let v = _mm512_loadu_si512(base.add((i * gq + g + h) * ROWS) as *const _);
+                    sstep(d, a, v, qv);
+                }
+            }
+            g += 2;
+        }
+        let mut out = [[_mm512_setzero_si512(); 4]; NS];
+        for i in 0..NS {
+            let s: [__m512i; 4] =
+                std::array::from_fn(|j| _mm512_add_epi32(acc[0][i][j], acc[1][i][j]));
+            let hi = _mm512_add_epi32(
+                _mm512_slli_epi32::<2>(s[1]),
+                _mm512_add_epi32(_mm512_slli_epi32::<4>(s[2]), _mm512_slli_epi32::<6>(s[3])),
+            );
+            out[i] = [_mm512_sub_epi32(s[0], hi), s[1], s[2], s[3]];
+        }
+        out
+    }
+
     #[inline(always)]
     unsafe fn step1<D: Decode>(
         d: &D,
@@ -412,12 +498,31 @@ mod x86 {
         let d = D::new();
         let qp = q.as_ptr();
         let mut b = range.start;
-        while b + 4 <= range.end {
-            let s = blocks::<4, D>(&d, p, qp, b);
+        let send = range.end.min(SUPER * p.supers);
+        debug_assert!(
+            b >= send || b.is_multiple_of(SUPER),
+            "range must start on a super-block"
+        );
+        while b + 2 * SUPER <= send {
+            let s = supers::<2, D>(&d, p, qp, b);
+            for (i, v) in s.iter().flatten().enumerate() {
+                _mm512_storeu_si512(out.add((b + i) * ROWS) as *mut _, *v);
+            }
+            b += 2 * SUPER;
+        }
+        if b + SUPER <= send {
+            let s = supers::<1, D>(&d, p, qp, b);
+            for (i, v) in s.iter().flatten().enumerate() {
+                _mm512_storeu_si512(out.add((b + i) * ROWS) as *mut _, *v);
+            }
+            b += SUPER;
+        }
+        while b + 2 <= range.end {
+            let s = blocks::<2, D>(&d, p, qp, b);
             for (i, v) in s.iter().enumerate() {
                 _mm512_storeu_si512(out.add((b + i) * ROWS) as *mut _, *v);
             }
-            b += 4;
+            b += 2;
         }
         while b < range.end {
             _mm512_storeu_si512(out.add(b * ROWS) as *mut _, block1::<D>(&d, p, qp, b));
@@ -473,27 +578,40 @@ mod x86 {
         let qp = q.as_ptr();
         let mut mx = _mm512_setzero_ps();
         let mut b = range.start;
-        // Software pipeline over groups of 4 blocks: the divisions of group i are issued right
-        // before group i + 1's dot products, and finished (scale, bias, act, store) after them.
-        let mut pv = [_mm512_setzero_ps(); 4];
-        let mut pb = usize::MAX;
-        while b + 4 <= range.end {
-            let s = blocks::<4, D>(&d, p, qp, b);
-            if pb != usize::MAX {
-                for i in 0..4 {
-                    mx = _mm512_max_ps(mx, epi_finish(pv[i], e, (pb + i) * ROWS, p.n, dst));
-                }
+        // Software pipeline over pairs of super-blocks: the divisions of one step are issued
+        // right before the next step's dot products, and finished (scale, bias, act, store)
+        // after them.
+        let send = range.end.min(SUPER * p.supers);
+        debug_assert!(
+            b >= send || b.is_multiple_of(SUPER),
+            "range must start on a super-block"
+        );
+        let mut pv = [_mm512_setzero_ps(); 2 * SUPER];
+        let (mut pb, mut pn) = (0usize, 0usize);
+        while b + 2 * SUPER <= send {
+            let s = supers::<2, D>(&d, p, qp, b);
+            for (i, v) in pv.iter().enumerate().take(pn) {
+                mx = _mm512_max_ps(mx, epi_finish(*v, e, (pb + i) * ROWS, p.n, dst));
             }
-            for i in 0..4 {
-                pv[i] = epi_div(s[i], e);
+            for (v, a) in pv.iter_mut().zip(s.iter().flatten()) {
+                *v = epi_div(*a, e);
             }
-            pb = b;
-            b += 4;
+            (pb, pn) = (b, 2 * SUPER);
+            b += 2 * SUPER;
         }
-        if pb != usize::MAX {
-            for i in 0..4 {
-                mx = _mm512_max_ps(mx, epi_finish(pv[i], e, (pb + i) * ROWS, p.n, dst));
+        if b + SUPER <= send {
+            let s = supers::<1, D>(&d, p, qp, b);
+            for (i, v) in pv.iter().enumerate().take(pn) {
+                mx = _mm512_max_ps(mx, epi_finish(*v, e, (pb + i) * ROWS, p.n, dst));
             }
+            for (v, a) in pv.iter_mut().zip(s.iter().flatten()) {
+                *v = epi_div(*a, e);
+            }
+            (pb, pn) = (b, SUPER);
+            b += SUPER;
+        }
+        for (i, v) in pv.iter().enumerate().take(pn) {
+            mx = _mm512_max_ps(mx, epi_finish(*v, e, (pb + i) * ROWS, p.n, dst));
         }
         while b + 2 <= range.end {
             let s = blocks::<2, D>(&d, p, qp, b);
@@ -568,6 +686,11 @@ mod tests {
         (100, 336),
         (256, 64),
         (3, 4096),
+        // Super-block region (64-row steps of 1 and 2) plus 16-row tail blocks.
+        (144, 48),
+        (208, 32),
+        (1024, 256),
+        (1000, 1024),
     ];
 
     fn case(rng: &mut StdRng, n: usize, k: usize) -> (Vec<i8>, PackedLanes, Vec<i8>) {

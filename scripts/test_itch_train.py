@@ -3,6 +3,7 @@
 
 Run: python3 scripts/test_itch_train.py
 """
+
 from __future__ import annotations
 
 import importlib.util

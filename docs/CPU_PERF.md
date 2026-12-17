@@ -1,5 +1,48 @@
 # CPU performance: rows-in-lanes kernel, Packed2 and spin pool
 
+## Round 3 (Dec 17): 64-row super-blocks in `cpu_lanes`
+
+**What changed.** In the 16-row layout, the four bit pairs of a packed byte are four different
+`k` of one row, so each needs its own activation broadcast and its own decode (an AND for pair 0,
+`vgf2p8affineqb` for pairs 1-3) before `vpdpbusd`: 8 vector ops per 256 weights. For every full
+group of four blocks, the four bit pairs now hold rows `r, r+16, r+32, r+48` at the **same** `k`.
+All four share one broadcast, so the undecoded byte can go straight into `vpdpbusd`: it sums to
+`S0 + 4·S1 + 16·S2 + 64·S3`. Pairs 1-3 are decoded as before and `S0` is recovered once per
+block at the end (`raw - (S1<<2) - (S2<<4) - (S3<<6)`, exact in wrapping i32). That makes 7 ops
+per 256 weights. The loop is bound by those ops (the weights sit in L2), so the expected gain on
+big layers is about 8/7 = 1.14×, which is what was measured. Up to three leftover blocks per
+layer keep the 16-row layout, so a 1-row or 16-row output layer is not padded to 64.
+
+**Measured** (8-vCPU Xeon VM, model 207 with AVX-512 F/BW/VNNI/VBMI + GFNI, 2 MiB L2 per core;
+`--features avx512`; `scripts/bench_cpu_ab.sh` builds `main` b814b31 as A and this branch as
+B and runs them interleaved, pinned to core 4; 20,000 requests after 2,000 warm-up per run). Each
+cell is the median p50 in µs across runs, with the min-max of the per-run p50 in brackets.
+
+| model | A: main, 1 thread | B: super-blocks, 1 thread | speedup | A: 4 threads | B: 4 threads | speedup |
+|---|---|---|---|---|---|---|
+| tiny 64-256-256-1 | 0.732 [0.728-0.859] | **0.700** [0.694-0.811] | 1.05× | 0.736 [0.730-0.893] | 0.705 [0.702-0.737] | 1.04× |
+| small 256-1024-1024-16 | 7.784 [7.709-10.152] | **6.904** [6.783-6.963] | 1.13× | 5.642 [5.107-6.095] | 5.162 [4.844-5.861] | 1.09× |
+| medium 1024-1024-1024-1024-4 | 17.803 [17.680-18.047] | **15.785** [15.498-17.359] | 1.13× | 11.760 [10.355-11.934] | 10.281 [9.603-10.477] | 1.14× |
+
+Single-thread columns: five runs each (`results/20261217-191810-ab`). Four-thread columns: five
+runs each (`results/20261217-192322-ab`). An earlier three-run four-thread A/B
+(`results/20261217-192131-ab`) was disturbed by another process on the VM and shows B slower on
+tiny and small with a wide spread; it is kept for honesty, not used in the table. Tiny gains less
+because its layers are small and the fixed costs (three quantizer passes, the epilogue divisions,
+a 1-row output layer) are a larger share.
+
+ITCH replay end to end, ternary QAT model, one pinned core, three interleaved runs each
+(`results/20261217-itch-ab`; bit-exact vs the scalar reference on 2,000 replayed decisions):
+inference p50 706 → **668 ns**, p99 1005 → 901 ns; message-to-decision p50 1.105 → **1.078 µs**,
+p99 1.88 → 1.78 µs.
+
+The same `main` binary ran slower on this VM today than on Nov 25 (medium 17.8 µs vs 13.6 µs),
+so these numbers are only comparable with each other, not with the rounds below.
+
+**Tried, did not help:** fat LTO + `codegen-units = 1` (tiny 0.696 → 0.699 µs, small 6.93 → 6.95
+µs, three interleaved runs: no change, the hot loops already carry their own
+`target_feature`s). Not adopted.
+
 ## Round 2 (Nov 25): rows-in-lanes 2-bit GEMV (`src/cpu_lanes.rs`)
 
 Measured on the same 8-vCPU Xeon VM (AVX-512 F/BW/VNNI/VBMI + GFNI). "Before" is a binary built
@@ -158,6 +201,12 @@ cutting instruction count (decode is now 2 instructions per 64 weights) and per-
 (about 0.8 MiB packed) fit in L2, which is why it gained the most.
 
 ## Reproduce
+
+A/B against any revision, interleaved and pinned, with a summary table and the machine description:
+```sh
+scripts/bench_cpu_ab.sh origin/main          # or: make bench-ab BASE=<rev>
+RUNS=5 THREADS=4 PIN_CORE=2 scripts/bench_cpu_ab.sh <rev>
+```
 
 ```bash
 cargo build --release --features avx512 --bin latency

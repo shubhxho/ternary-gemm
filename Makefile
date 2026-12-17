@@ -4,7 +4,7 @@ PY ?= python3
 
 # make langs [ZIG=... MOJO=... JULIA=... FUTHARK=... PYTHON=...]: other-language ports vs the Rust vectors
 .PHONY: langs lang-vectors
-.PHONY: all check fmt fmt-check clippy test doc compile-check latency-cpu bench hooks deny msrv fuzz latency-json compare results-validate roofline autotune clean
+.PHONY: all check fmt fmt-check clippy test doc compile-check latency-cpu bench bench-ab bench-smoke hooks deny msrv fuzz latency-json compare results-validate roofline autotune clean
 
 all: check
 
@@ -55,6 +55,18 @@ roofline:
 # Autotune on the local GPU (fails without one).
 autotune:
 	$(CARGO) run --release --bin autotune -- --out results/$$(date +%Y%m%d-%H%M%S)-autotune --cache results/tune-cache.csv
+
+# Interleaved CPU latency A/B of the working tree against BASE (default origin/main):
+# results/<time>-ab/summary.md with median p50/p99 and the run-to-run spread.
+BASE ?= origin/main
+bench-ab:
+	./scripts/bench_cpu_ab.sh $(BASE)
+
+# What the CI bench-smoke job runs (each criterion bench once, short latency run, schema check).
+bench-smoke:
+	$(CARGO) bench --features avx512 --bench cpu -- --test
+	$(CARGO) run --release --features avx512 --bin latency -- --cpu-only --skip-reference --iters 2000 --warmup 200 --json target/bench-smoke.json
+	$(PY) scripts/compare_results.py validate target/bench-smoke.json
 
 # Full GPU benchmark (fails without a GPU).
 bench:
