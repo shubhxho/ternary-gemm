@@ -12,10 +12,10 @@ pip install "./bindings/python[test]" && (cd bindings/python/tests && pytest -q)
 import ternary_gemm as tg
 
 p = tg.PackedTernary.from_float(weights, n=2560, k=2560)  # absmean ternarization + 2-bit pack
-y = tg.CpuGemm(p, threads=4)(x, batch=4)                    # flat lists, row-major
+y = tg.CpuGemm(p, threads=4)(x, batch=4)  # flat lists, row-major
 
 m = tg.SignalModel.random([64, 256, 256, 1], seed=0)
-signal = m(features)                                        # allocation-free SIMD path
+signal = m(features)  # allocation-free SIMD path
 
 lt = tg.LoopedTransformer.random(512, 8, 2048, loops=8, inject="add", halt_tol=0.05)
 hidden, loops_run = lt(x_tokens, tokens=16)
@@ -27,6 +27,7 @@ It round-trips through Python lists: an integration stub, not a fast path.
 
 ```python
 from ternary_gemm import torch_ops
+
 h = torch_ops.register_weights(p)
 y = torch.ops.ternary_gemm.gemm_i8(torch.randn(4, 2560), h)
 ```

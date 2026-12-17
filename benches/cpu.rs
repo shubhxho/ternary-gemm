@@ -64,6 +64,30 @@ fn packing(c: &mut Criterion) {
     g.finish();
 }
 
+/// The batch-1 GEMV kernel alone (integer row sums, no epilogue). `level()` in the id says which
+/// path ran: the AVX-512 super-block kernel, or the scalar decode without AVX-512.
+fn lanes_gemv(c: &mut Criterion) {
+    use ternary_gemm::cpu_lanes::{gemv, level, PackedLanes};
+    let mut g = c.benchmark_group("lanes_gemv");
+    let mut rng = StdRng::seed_from_u64(3);
+    let shapes: &[(usize, usize)] = if level() == "scalar" {
+        &[(256, 256)]
+    } else {
+        &[(256, 256), (1024, 1024), (4096, 4096)]
+    };
+    for &(n, k) in shapes {
+        let w: Vec<i8> = (0..n * k).map(|_| rng.random_range(-1i8..=1)).collect();
+        let p = PackedLanes::from_ternary(&w, n, k);
+        let q: Vec<i8> = (0..p.q_len()).map(|_| rng.random()).collect();
+        let mut out = vec![0i32; p.n_padded()];
+        g.throughput(Throughput::Elements((n * k) as u64));
+        g.bench_function(BenchmarkId::new(level(), format!("{n}x{k}")), |b| {
+            b.iter(|| gemv(&p, black_box(&q), &mut out))
+        });
+    }
+    g.finish();
+}
+
 fn looped(c: &mut Criterion) {
     use ternary_gemm::looped::*;
     let cfg = BlockConfig {
@@ -95,5 +119,12 @@ fn looped(c: &mut Criterion) {
     g.finish();
 }
 
-criterion_group!(benches, quantize, signal_models, packing, looped);
+criterion_group!(
+    benches,
+    quantize,
+    signal_models,
+    packing,
+    lanes_gemv,
+    looped
+);
 criterion_main!(benches);

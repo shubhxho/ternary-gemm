@@ -176,7 +176,24 @@ def init_params(seed):
     return params
 
 
-def train(params, Xtr, ytr, Xva, yva, qat, epochs, lr, bs, seed, log, weight_decay=1e-5, cosine=False, lr_min=1e-5, teacher=None, distill=0.0):
+def train(
+    params,
+    Xtr,
+    ytr,
+    Xva,
+    yva,
+    qat,
+    epochs,
+    lr,
+    bs,
+    seed,
+    log,
+    weight_decay=1e-5,
+    cosine=False,
+    lr_min=1e-5,
+    teacher=None,
+    distill=0.0,
+):
     """Adam(W) loop. Returns (best_val_auc, best_params, best_epoch).
 
     If `teacher` and `distill` > 0, the student also matches the teacher's dense logits with MSE
@@ -464,7 +481,9 @@ def main():
     ap.add_argument("--distill", type=float, default=None, help="QAT logit-MSE mix with the dense teacher (0 = off)")
     ap.add_argument("--cosine", action=argparse.BooleanOptionalAction, default=None)
     ap.add_argument("--walk-forward", action="store_true", help="also run expanding-window folds (robustness only)")
-    ap.add_argument("--only-walk-forward", action="store_true", help="skip the official split and only run walk-forward folds")
+    ap.add_argument(
+        "--only-walk-forward", action="store_true", help="skip the official split and only run walk-forward folds"
+    )
     a = ap.parse_args()
     dflt = recipe_defaults(a.recipe)
     for k, v in dflt.items():

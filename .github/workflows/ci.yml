@@ -53,12 +53,37 @@ jobs:
       - run: cargo test --release --all-targets
       - name: Converter (feature convert)
         run: cargo test --release --features convert --test convert
-      - name: AVX-512 VNNI path (runtime-detected; exercised only on runners that have it)
-        run: cargo test --release --features avx512 --test mlp -- --nocapture
+      # The cpu_lanes unit tests (super-block kernel vs scalar decode vs naive) only compile with
+      # the avx512 feature, so run the whole suite with it. The kernels are runtime-detected:
+      # on runners without AVX-512 VNNI the same tests cover the scalar fallback instead.
+      - name: AVX-512 build, full suite (bit-exact checks run on whichever path the runner has)
+        run: cargo test --release --features avx512 --all-targets
+      - name: Which CPU path ran
+        if: runner.os == 'Linux'
+        run: grep -oE 'avx512(_vnni|vnni|vbmi|bw|f)|gfni' /proc/cpuinfo | sort -u | tr '\n' ' ' || true
       - name: CPU-only build with SIMD (no cuda feature)
         run: cargo test --release --no-default-features --features avx2
       - name: CPU-only, portable code paths (no SIMD feature)
         run: cargo test --release --no-default-features
+
+  bench-smoke:
+    name: bench smoke (criterion --test, latency JSON validated)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          submodules: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      # Runs every criterion benchmark once (no timing) so a broken bench fails CI, then a short
+      # CPU latency run whose JSON must match docs/results-schema.json. Hosted-runner timings are
+      # not comparable between runs, so nothing here gates on speed.
+      - run: cargo bench --features avx512 --bench cpu -- --test
+      - run: cargo run --release --features avx512 --bin latency -- --cpu-only --skip-reference --iters 2000 --warmup 200 --json bench-smoke.json
+      - run: python3 scripts/compare_results.py validate bench-smoke.json
+      - run: python3 scripts/summarize_runs.py "smoke=bench-smoke.json" --all-paths >> "$GITHUB_STEP_SUMMARY"
+      - name: Bench scripts parse
+        run: bash -n scripts/bench_cpu_ab.sh
 
   msrv:
     name: MSRV (1.88)

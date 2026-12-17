@@ -4,7 +4,7 @@
 //! kernels whose data flow differs from the main dp4a kernel ([`emulate_lut`], [`emulate_splitk`],
 //! [`emulate_batched`]), a model of the warp-specialized kernel's barrier protocol
 //! ([`simulate_warpspec`]), and the launch heuristics the GPU wrapper uses ([`splitk_factor`],
-//! [`pick_ext_kernel`], shared-memory sizes). The bulk kernel has the same math as cp.async r2
+//! [`pick_ext_kernel`](crate::gpu::pick_ext_kernel), shared-memory sizes). The bulk kernel has the same math as cp.async r2
 //! (only the prefetch instruction changes), so it is covered by [`reference_gemv`].
 //!
 //! No GPU is needed for anything here, so the tests run everywhere; the CUDA kernels themselves
