@@ -7,6 +7,12 @@ All notable changes are listed here. The format follows
 ## [Unreleased]
 
 ### Changed
+* **Breaking:** `itch::SymBook::bids` / `asks` are now `itch::Side` (a sorted `Vec` price
+  ladder with the touch at the end) instead of `BTreeMap<u32, u64>`; read them with `iter()`
+  (touch outwards), `best()` and `len()`. ITCH replay, 5 interleaved runs vs `main` 06ecb60:
+  book update p50 80.8 → 57.5 ns (p99 unchanged, ~585-590 ns), features + normalize p50 292 →
+  265 ns, end to end p50 1.106 → 1.064 µs; features still bit-exact vs `features_reference`
+  on every decision (`results/20261217-itch-ladder/`).
 * `cpu_lanes`: full groups of 64 rows use a super-block layout where the four codes in a byte
   share one activation broadcast, so the raw byte feeds `vpdpbusd` directly and only three bit
   pairs are decoded (7 vector ops per 256 weights instead of 8). Bit-exact. Measured p50, same VM,
